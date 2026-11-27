@@ -1,14 +1,15 @@
 import numpy as np
-import pandas as pd
 
 
 def convert_dataframe_to_float32(
-    df: pd.DataFrame,
+    df,
     feature_cols: list[str],
     cat_maps: dict,
     fit_cats: bool = False,
 ) -> np.ndarray:
     """Chuyển đổi DataFrame đặc trưng sang ma trận float32 (hỗ trợ số, hex 0x..., boolean, text)."""
+    import pandas as pd
+
     n_rows = len(df)
     n_cols = len(feature_cols)
     out = np.full((n_rows, n_cols), np.nan, dtype=np.float32)
@@ -35,7 +36,6 @@ def convert_dataframe_to_float32(
                 if valid_split.any():
                     num.loc[rem[valid_split].index] = num_split[valid_split]
 
-            # Chuyển chuỗi Hex (ví dụ: 0x000c -> 12.0)
             is_hex = rem.str.startswith(("0x", "0X"))
             if is_hex.any():
                 hex_vals = rem[is_hex].apply(
@@ -45,7 +45,6 @@ def convert_dataframe_to_float32(
                 )
                 num.loc[rem[is_hex].index] = hex_vals
 
-            # Xử lý True/False và chuỗi phân loại
             still_mask = s.notna() & num.isna()
             if still_mask.any():
                 rem2 = s[still_mask].astype(str).str.strip()
