@@ -1,0 +1,15 @@
+{
+  "model": "Random Forest",
+  "best_params": {
+    "n_estimators": 80,
+    "max_depth": 20,
+    "min_samples_leaf": 10,
+    "class_weight": null
+  },
+  "accuracy": 0.968472555505594,
+  "macro_f1": 0.7826111337580973,
+  "weighted_f1": 0.9611747612113399,
+  "train_time_seconds": 380.6956841945648,
+  "predict_latency_ms_per_packet": 0.046409657999902265,
+  "total_test_packets": 1123085
+}

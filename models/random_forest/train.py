@@ -65,7 +65,7 @@ def _parse_token(raw_str: str, cmap: dict, fit_cats: bool) -> float:
         return float(s)
     except ValueError:
         if fit_cats:
-            if s not in cmap:
+            if len(cmap) < 200 and s not in cmap:
                 cmap[s] = float(len(cmap) + 1)
             return cmap[s]
         return cmap.get(s, np.nan)
