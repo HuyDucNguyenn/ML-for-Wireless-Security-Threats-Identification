@@ -30,6 +30,10 @@ def convert_dataframe_to_float32(
             has_comma = rem.str.contains(",", regex=False)
             if has_comma.any():
                 rem = rem.where(~has_comma, rem.str.split(",").str[0].str.strip())
+                num_split = pd.to_numeric(rem, errors="coerce")
+                valid_split = num_split.notna()
+                if valid_split.any():
+                    num.loc[rem[valid_split].index] = num_split[valid_split]
 
             # Chuyển chuỗi Hex (ví dụ: 0x000c -> 12.0)
             is_hex = rem.str.startswith(("0x", "0X"))

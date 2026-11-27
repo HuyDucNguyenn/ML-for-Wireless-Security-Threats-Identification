@@ -1,20 +1,21 @@
+import os
+os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+
 import gc
 import json
 import sys
 import time
 from pathlib import Path
 
+# Bắt buộc import pyarrow trước numpy/pandas/sklearn/matplotlib để tránh Segfault trên Python 3.13
+import pyarrow.parquet as pq
 import joblib
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import pyarrow.parquet as pq
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
 
-# Tự động nhận diện thư mục gốc dù chạy bằng script hay cell Kaggle
 if "__file__" in globals():
     PROJECT_ROOT = Path(__file__).resolve().parents[2]
 elif (Path.cwd() / "shared").exists():
@@ -78,7 +79,6 @@ def load_train_balanced(parquet_path: Path, feature_cols: list[str], normal_keep
     del X_chunks, y_chunks
     gc.collect()
 
-    # Tính trung vị từng cột và điền khuyết NaN tại chỗ
     col_medians = np.zeros(len(feature_cols), dtype=np.float32)
     for i in range(len(feature_cols)):
         col = X_train[:, i]
@@ -122,6 +122,10 @@ def evaluate_streaming(clf, parquet_path: Path, feature_cols: list[str], col_med
 
 
 def save_evidence(y_true, y_pred, feature_cols, importances, train_sec, latency_ms, best_params):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     label_indices = list(range(len(LABELS)))
     metrics = {
         "model": "Random Forest",
@@ -135,13 +139,11 @@ def save_evidence(y_true, y_pred, feature_cols, importances, train_sec, latency_
     }
     (EVIDENCE_DIR / "metrics.json").write_text(json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    # Báo cáo chi tiết từng loại tấn công
     report = classification_report(
         y_true, y_pred, labels=label_indices, target_names=LABELS, output_dict=True, zero_division=0
     )
     pd.DataFrame(report).T.to_csv(EVIDENCE_DIR / "per_class_report.csv", index_label="class")
 
-    # Biểu đồ Confusion Matrix chuẩn hóa
     cm = confusion_matrix(y_true, y_pred, labels=label_indices).astype(float)
     cm_norm = cm / np.maximum(cm.sum(axis=1, keepdims=True), 1)
     fig, ax = plt.subplots(figsize=(11, 9))
@@ -156,7 +158,6 @@ def save_evidence(y_true, y_pred, feature_cols, importances, train_sec, latency_
     fig.savefig(EVIDENCE_DIR / "confusion_matrix.png", dpi=160)
     plt.close(fig)
 
-    # Biểu đồ Top 20 đặc trưng quan trọng nhất
     top_idx = np.argsort(importances)[-20:]
     fig, ax = plt.subplots(figsize=(9, 6))
     ax.barh(np.asarray(feature_cols)[top_idx], importances[top_idx], color="#2b7bba")
@@ -175,12 +176,12 @@ def main():
     test_path = data_dir / "test.parquet"
 
     feature_cols = get_feature_columns(train_path)
-    print(f"[*] Số cột đặc trưng sử dụng: {len(feature_cols)}")
+    print(f"[*] Số cột đặc trưng sử dụng: {len(feature_cols)}", flush=True)
 
-    print("[*] Đang nạp tập Train (giữ 100% lớp tấn công + 10% lớp Normal)...")
+    print("[*] Đang nạp tập Train (giữ 100% lớp tấn công + 10% lớp Normal)...", flush=True)
     t0 = time.time()
     X_train, y_train, col_medians, cat_maps = load_train_balanced(train_path, feature_cols, normal_keep_ratio=0.10)
-    print(f"[+] Đã nạp X_train: {X_train.shape} | RAM: {X_train.nbytes / (1024**3):.2f} GB ({time.time() - t0:.1f}s)")
+    print(f"[+] Đã nạp X_train: {X_train.shape} | RAM: {X_train.nbytes / (1024**3):.2f} GB ({time.time() - t0:.1f}s)", flush=True)
 
     candidates = [
         {"n_estimators": 80, "max_depth": 20, "min_samples_leaf": 10, "class_weight": None},
@@ -190,7 +191,7 @@ def main():
     trained = []
     for params in candidates:
         ts = time.time()
-        print(f"\n[*] Đang train Random Forest với tham số: {params}")
+        print(f"\n[*] Đang train Random Forest với tham số: {params}", flush=True)
         clf = RandomForestClassifier(
             n_estimators=params["n_estimators"],
             max_depth=params["max_depth"],
@@ -201,19 +202,19 @@ def main():
         )
         clf.fit(X_train, y_train)
         elapsed = time.time() - ts
-        print(f"[+] Hoàn tất train trong {elapsed:.1f}s")
+        print(f"[+] Hoàn tất train trong {elapsed:.1f}s", flush=True)
         trained.append((params, clf, elapsed))
 
     del X_train, y_train
     gc.collect()
 
-    print("\n[*] Đang chọn mô hình tốt nhất trên toàn bộ tập Validation...")
+    print("\n[*] Đang chọn mô hình tốt nhất trên toàn bộ tập Validation...", flush=True)
     best_model, best_params, best_train_sec, best_f1 = None, None, 0.0, -1.0
     for params, clf, elapsed in trained:
         yv_true, yv_pred, _ = evaluate_streaming(clf, val_path, feature_cols, col_medians, cat_maps)
         val_f1 = f1_score(yv_true, yv_pred, average="macro", zero_division=0)
         val_acc = accuracy_score(yv_true, yv_pred)
-        print(f"[+] {params} -> Val Accuracy: {val_acc:.4f} | Val Macro-F1: {val_f1:.4f}")
+        print(f"[+] {params} -> Val Accuracy: {val_acc:.4f} | Val Macro-F1: {val_f1:.4f}", flush=True)
         if val_f1 > best_f1:
             best_f1 = val_f1
             best_model = clf
@@ -223,14 +224,13 @@ def main():
     del trained
     gc.collect()
 
-    print("\n[*] Đang đánh giá mô hình tốt nhất trên toàn bộ tập Test...")
+    print("\n[*] Đang đánh giá mô hình tốt nhất trên toàn bộ tập Test...", flush=True)
     yt_true, yt_pred, latency_ms = evaluate_streaming(best_model, test_path, feature_cols, col_medians, cat_maps)
     metrics = save_evidence(
         yt_true, yt_pred, feature_cols, best_model.feature_importances_, best_train_sec, latency_ms, best_params
     )
-    print("[+] Kết quả trên tập Test:", json.dumps(metrics, indent=2, ensure_ascii=False))
+    print("[+] Kết quả trên tập Test:", json.dumps(metrics, indent=2, ensure_ascii=False), flush=True)
 
-    # Lưu model.joblib và metadata.json để dùng cho tool bắt gói thực tế
     model_file = ARTIFACTS_DIR / "model.joblib"
     joblib.dump(best_model, model_file, compress=3)
 
@@ -246,8 +246,8 @@ def main():
     (ARTIFACTS_DIR / "metadata.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
 
     size_mb = model_file.stat().st_size / (1024 * 1024)
-    print(f"\n[SUCCESS] Đã lưu model.joblib ({size_mb:.1f} MB) tại {ARTIFACTS_DIR}")
-    print(f"[SUCCESS] Đã lưu toàn bộ bằng chứng tại {EVIDENCE_DIR}")
+    print(f"\n[SUCCESS] Đã lưu model.joblib ({size_mb:.1f} MB) tại {ARTIFACTS_DIR}", flush=True)
+    print(f"[SUCCESS] Đã lưu toàn bộ bằng chứng tại {EVIDENCE_DIR}", flush=True)
 
 
 if __name__ == "__main__":
