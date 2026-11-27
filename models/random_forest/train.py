@@ -1,18 +1,14 @@
-import os
-os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
-os.environ.setdefault("OMP_NUM_THREADS", "4")
-
 import gc
 import json
+import math
 import sys
 import time
 from pathlib import Path
 
-# Bắt buộc import pyarrow trước numpy/pandas/sklearn/matplotlib để tránh Segfault trên Python 3.13
-import pyarrow.parquet as pq
 import joblib
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
 
@@ -35,7 +31,6 @@ from shared.config import (
     SEED,
     find_dataset_dir,
 )
-from shared.feature_pipeline import convert_dataframe_to_float32
 
 RF_DIR = PROJECT_ROOT / "models" / "random_forest"
 ARTIFACTS_DIR = RF_DIR / "artifacts"
@@ -50,75 +45,125 @@ def get_feature_columns(parquet_path: Path) -> list[str]:
     return [name for name in schema.names if name not in excluded]
 
 
-def load_train_balanced(parquet_path: Path, feature_cols: list[str], normal_keep_ratio: float = 0.10):
-    """Đọc theo từng lô nhỏ 50.000 dòng, giữ 100% mẫu tấn công và 10% mẫu Normal để chống tràn RAM."""
-    pf = pq.ParquetFile(parquet_path)
+def _parse_token(raw_str: str, cmap: dict, fit_cats: bool) -> float:
+    s = raw_str.strip()
+    if not s or s.lower() in ("nan", "none", "?"):
+        return np.nan
+    if "," in s:
+        s = s.split(",", 1)[0].strip()
+    if s.startswith(("0x", "0X")):
+        try:
+            return float(int(s, 16))
+        except ValueError:
+            return np.nan
+    low = s.lower()
+    if low == "true":
+        return 1.0
+    if low == "false":
+        return 0.0
+    try:
+        return float(s)
+    except ValueError:
+        if fit_cats:
+            if s not in cmap:
+                cmap[s] = float(len(cmap) + 1)
+            return cmap[s]
+        return cmap.get(s, np.nan)
+
+
+def _convert_column_values(raw_vals: list, cmap: dict, fit_cats: bool) -> np.ndarray:
+    """Chuyển đổi danh sách giá trị của 1 cột sang mảng float32 dùng bộ nhớ đệm (memoization)."""
+    cache = {}
+    out = np.empty(len(raw_vals), dtype=np.float32)
+    for idx, v in enumerate(raw_vals):
+        if v is None:
+            out[idx] = np.nan
+        elif isinstance(v, (int, float)):
+            out[idx] = float(v)
+        elif v in cache:
+            out[idx] = cache[v]
+        else:
+            parsed = _parse_token(str(v), cmap, fit_cats)
+            cache[v] = parsed
+            out[idx] = parsed
+    return out
+
+
+def load_train_columnar(parquet_path: Path, feature_cols: list[str], normal_keep_ratio: float = 0.10):
+    """Đọc từng cột một từ Parquet (không dùng to_pandas), giữ 100% mẫu tấn công + 10% mẫu Normal."""
     rng = np.random.default_rng(SEED)
-    cat_maps = {}
-    X_chunks, y_chunks = [], []
 
-    for batch in pf.iter_batches(batch_size=50_000, columns=[LABEL_COLUMN] + feature_cols, use_threads=False):
-        df = batch.to_pandas()
-        y_b = df[LABEL_COLUMN].astype(str).str.strip().map(LABEL_TO_INDEX).fillna(NORMAL_INDEX).to_numpy(dtype=np.int64)
+    # 1. Đọc trước cột nhãn để xác định các dòng cần giữ lại
+    raw_labels = pq.read_table(parquet_path, columns=[LABEL_COLUMN], use_threads=False)[LABEL_COLUMN].to_pylist()
+    y_all = np.fromiter(
+        (LABEL_TO_INDEX.get(str(lbl).strip(), NORMAL_INDEX) for lbl in raw_labels),
+        dtype=np.int64,
+        count=len(raw_labels),
+    )
+    del raw_labels
 
-        is_attack = y_b != NORMAL_INDEX
-        keep_normal = (~is_attack) & (rng.random(len(y_b)) < normal_keep_ratio)
-        keep_mask = is_attack | keep_normal
-
-        if np.any(keep_mask):
-            df_kept = df.loc[keep_mask, feature_cols].reset_index(drop=True)
-            X_b = convert_dataframe_to_float32(df_kept, feature_cols, cat_maps, fit_cats=True)
-            X_chunks.append(X_b)
-            y_chunks.append(y_b[keep_mask])
-
-        del df, batch
-        gc.collect()
-
-    X_train = np.vstack(X_chunks)
-    y_train = np.concatenate(y_chunks)
-    del X_chunks, y_chunks
+    is_attack = y_all != NORMAL_INDEX
+    keep_mask = is_attack | (rng.random(len(y_all)) < normal_keep_ratio)
+    keep_indices = np.flatnonzero(keep_mask)
+    y_train = y_all[keep_indices]
+    del y_all, is_attack, keep_mask
     gc.collect()
 
-    col_medians = np.zeros(len(feature_cols), dtype=np.float32)
-    for i in range(len(feature_cols)):
-        col = X_train[:, i]
-        finite = np.isfinite(col)
-        med = float(np.median(col[finite])) if np.any(finite) else 0.0
-        col_medians[i] = med
-        col[~finite] = med
+    n_rows = len(keep_indices)
+    n_cols = len(feature_cols)
+    X_train = np.empty((n_rows, n_cols), dtype=np.float32)
+    col_medians = np.zeros(n_cols, dtype=np.float32)
+    cat_maps = {}
 
+    # 2. Đọc và chuẩn hóa lần lượt từng cột
+    for i, col_name in enumerate(feature_cols):
+        col_vals = pq.read_table(parquet_path, columns=[col_name], use_threads=False)[col_name].to_pylist()
+        sampled_vals = [col_vals[idx] for idx in keep_indices]
+        del col_vals
+
+        cmap = cat_maps.setdefault(col_name, {})
+        arr = _convert_column_values(sampled_vals, cmap, fit_cats=True)
+        del sampled_vals
+
+        finite = np.isfinite(arr)
+        med = float(np.median(arr[finite])) if np.any(finite) else 0.0
+        col_medians[i] = med
+        arr[~finite] = med
+        X_train[:, i] = arr
+
+        if (i + 1) % 50 == 0 or (i + 1) == n_cols:
+            print(f"    -> Đã nạp {i + 1}/{n_cols} cột...", flush=True)
+
+    gc.collect()
     return X_train, y_train, col_medians, cat_maps
 
 
-def evaluate_streaming(clf, parquet_path: Path, feature_cols: list[str], col_medians: np.ndarray, cat_maps: dict):
-    """Chấm điểm toàn bộ tập Val/Test theo từng lô 100.000 dòng."""
-    pf = pq.ParquetFile(parquet_path)
-    y_true_all, y_pred_all = [], []
-    latency_ms = 0.0
+def load_eval_columnar(parquet_path: Path, feature_cols: list[str], col_medians: np.ndarray, cat_maps: dict):
+    """Nạp toàn bộ tập Val/Test theo từng cột một để tránh tràn RAM và Segfault."""
+    raw_labels = pq.read_table(parquet_path, columns=[LABEL_COLUMN], use_threads=False)[LABEL_COLUMN].to_pylist()
+    y_true = np.fromiter(
+        (LABEL_TO_INDEX.get(str(lbl).strip(), NORMAL_INDEX) for lbl in raw_labels),
+        dtype=np.int64,
+        count=len(raw_labels),
+    )
+    del raw_labels
 
-    for batch in pf.iter_batches(batch_size=100_000, columns=[LABEL_COLUMN] + feature_cols, use_threads=False):
-        df = batch.to_pandas()
-        y_b = df[LABEL_COLUMN].astype(str).str.strip().map(LABEL_TO_INDEX).fillna(NORMAL_INDEX).to_numpy(dtype=np.int64)
-        X_b = convert_dataframe_to_float32(df[feature_cols], feature_cols, cat_maps, fit_cats=False)
+    n_rows = len(y_true)
+    n_cols = len(feature_cols)
+    X = np.empty((n_rows, n_cols), dtype=np.float32)
 
-        for i in range(len(feature_cols)):
-            col = X_b[:, i]
-            finite = np.isfinite(col)
-            col[~finite] = col_medians[i]
+    for i, col_name in enumerate(feature_cols):
+        col_vals = pq.read_table(parquet_path, columns=[col_name], use_threads=False)[col_name].to_pylist()
+        cmap = cat_maps.get(col_name, {})
+        arr = _convert_column_values(col_vals, cmap, fit_cats=False)
+        del col_vals
 
-        if latency_ms == 0.0 and len(X_b) >= 1000:
-            t0 = time.perf_counter()
-            clf.predict(X_b[:1000])
-            latency_ms = (time.perf_counter() - t0) * 1000.0 / 1000.0
+        finite = np.isfinite(arr)
+        arr[~finite] = col_medians[i]
+        X[:, i] = arr
 
-        preds = clf.predict(X_b)
-        y_true_all.append(y_b)
-        y_pred_all.append(preds)
-
-        del df, batch, X_b
-        gc.collect()
-
-    return np.concatenate(y_true_all), np.concatenate(y_pred_all), latency_ms
+    gc.collect()
+    return X, y_true
 
 
 def save_evidence(y_true, y_pred, feature_cols, importances, train_sec, latency_ms, best_params):
@@ -178,9 +223,9 @@ def main():
     feature_cols = get_feature_columns(train_path)
     print(f"[*] Số cột đặc trưng sử dụng: {len(feature_cols)}", flush=True)
 
-    print("[*] Đang nạp tập Train (giữ 100% lớp tấn công + 10% lớp Normal)...", flush=True)
+    print("[*] Đang nạp tập Train theo từng cột (100% lớp tấn công + 10% lớp Normal)...", flush=True)
     t0 = time.time()
-    X_train, y_train, col_medians, cat_maps = load_train_balanced(train_path, feature_cols, normal_keep_ratio=0.10)
+    X_train, y_train, col_medians, cat_maps = load_train_columnar(train_path, feature_cols, normal_keep_ratio=0.10)
     print(f"[+] Đã nạp X_train: {X_train.shape} | RAM: {X_train.nbytes / (1024**3):.2f} GB ({time.time() - t0:.1f}s)", flush=True)
 
     candidates = [
@@ -208,12 +253,14 @@ def main():
     del X_train, y_train
     gc.collect()
 
-    print("\n[*] Đang chọn mô hình tốt nhất trên toàn bộ tập Validation...", flush=True)
+    print("\n[*] Đang nạp tập Validation để chọn mô hình tốt nhất...", flush=True)
+    X_val, y_val = load_eval_columnar(val_path, feature_cols, col_medians, cat_maps)
+
     best_model, best_params, best_train_sec, best_f1 = None, None, 0.0, -1.0
     for params, clf, elapsed in trained:
-        yv_true, yv_pred, _ = evaluate_streaming(clf, val_path, feature_cols, col_medians, cat_maps)
-        val_f1 = f1_score(yv_true, yv_pred, average="macro", zero_division=0)
-        val_acc = accuracy_score(yv_true, yv_pred)
+        yv_pred = clf.predict(X_val)
+        val_f1 = f1_score(y_val, yv_pred, average="macro", zero_division=0)
+        val_acc = accuracy_score(y_val, yv_pred)
         print(f"[+] {params} -> Val Accuracy: {val_acc:.4f} | Val Macro-F1: {val_f1:.4f}", flush=True)
         if val_f1 > best_f1:
             best_f1 = val_f1
@@ -221,15 +268,24 @@ def main():
             best_params = params
             best_train_sec = elapsed
 
-    del trained
+    del X_val, y_val, trained
     gc.collect()
 
-    print("\n[*] Đang đánh giá mô hình tốt nhất trên toàn bộ tập Test...", flush=True)
-    yt_true, yt_pred, latency_ms = evaluate_streaming(best_model, test_path, feature_cols, col_medians, cat_maps)
+    print("\n[*] Đang nạp tập Test để đánh giá cuối cùng...", flush=True)
+    X_test, y_test = load_eval_columnar(test_path, feature_cols, col_medians, cat_maps)
+
+    t_lat = time.perf_counter()
+    best_model.predict(X_test[:1000])
+    latency_ms = (time.perf_counter() - t_lat) * 1000.0 / 1000.0
+
+    yt_pred = best_model.predict(X_test)
     metrics = save_evidence(
-        yt_true, yt_pred, feature_cols, best_model.feature_importances_, best_train_sec, latency_ms, best_params
+        y_test, yt_pred, feature_cols, best_model.feature_importances_, best_train_sec, latency_ms, best_params
     )
     print("[+] Kết quả trên tập Test:", json.dumps(metrics, indent=2, ensure_ascii=False), flush=True)
+
+    del X_test, y_test
+    gc.collect()
 
     model_file = ARTIFACTS_DIR / "model.joblib"
     joblib.dump(best_model, model_file, compress=3)
