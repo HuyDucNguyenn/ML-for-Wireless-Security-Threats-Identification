@@ -1,18 +1,3 @@
-[04:04:23] [CẢNH BÁO TẤN CÔNG] Loại: Website_spoofing | Phát hiện: 1/10 gói
-[04:04:23] [CẢNH BÁO TẤN CÔNG] Loại: (Re)Assoc | Phát hiện: 5/10 gói
-[04:04:24] [CẢNH BÁO TẤN CÔNG] Loại: (Re)Assoc | Phát hiện: 4/10 gói
-[04:04:24] [CẢNH BÁO TẤN CÔNG] Loại: Botnet | Phát hiện: 4/10 gói
-[04:04:24] [CẢNH BÁO TẤN CÔNG] Loại: Disas | Phát hiện: 4/10 gói
-[04:04:25] [CẢNH BÁO TẤN CÔNG] Loại: Evil_Twin | Phát hiện: 5/10 gói
-[04:04:25] [CẢNH BÁO TẤN CÔNG] Loại: Evil_Twin | Phát hiện: 5/10 gói
-[04:04:25] [CẢNH BÁO TẤN CÔNG] Loại: Kr00k | Phát hiện: 5/10 gói
-[04:04:25] [CẢNH BÁO TẤN CÔNG] Loại: Krack | Phát hiện: 3/10 gói
-[04:04:26] [CẢNH BÁO TẤN CÔNG] Loại: RogueAP | Phát hiện: 5/10 gói
-[04:04:26] [CẢNH BÁO TẤN CÔNG] Loại: RogueAP | Phát hiện: 5/10 gói
-[04:04:26] [CẢNH BÁO TẤN CÔNG] Loại: SSDP | Phát hiện: 5/10 gói
-[04:04:27] [CẢNH BÁO TẤN CÔNG] Loại: SSDP | Phát hiện: 5/10 gói
-[04:04:27] [CẢNH BÁO TẤN CÔNG] Loại: SSH | Phát hiện: 5/10 gói
-[04:04:27] [CẢNH BÁO TẤN CÔNG] Loại: Website_spoofing | Phát hiện: 5/10 gói
 [04:09:37] [Gói 001/700] [PHÁT HIỆN TẤN CÔNG] Loại: Kr00k | Độ tin cậy: 39.9%
 [04:09:37] [Gói 004/700] [PHÁT HIỆN TẤN CÔNG] Loại: Disas | Độ tin cậy: 39.0%
 [04:09:37] [Gói 005/700] [PHÁT HIỆN TẤN CÔNG] Loại: Deauth | Độ tin cậy: 37.2%
