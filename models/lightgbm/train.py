@@ -3,19 +3,27 @@ import os
 os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
 os.environ.setdefault("OMP_NUM_THREADS", "4")
 
+from collections import Counter
 import gc
 import json
+import math
 import sys
 import time
+import warnings
 from pathlib import Path
 
-# Import pyarrow trước numpy/pandas/sklearn/lightgbm để tránh Segfault trên Python 3.13 của Kaggle
 import pyarrow.parquet as pq
 import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
+
+warnings.filterwarnings(
+    "ignore",
+    message="X does not have valid feature names, but LGBMClassifier was fitted with feature names",
+    category=UserWarning,
+)
 
 if "__file__" in globals():
     PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -41,45 +49,58 @@ LGBM_DIR = Path(os.environ["LGBM_OUT"]) if "LGBM_OUT" in os.environ else PROJECT
 ARTIFACTS_DIR = LGBM_DIR / "artifacts"
 EVIDENCE_DIR = LGBM_DIR / "evidence"
 
-NORMAL_KEEP_RATIO = 0.10
+NORMAL_KEEP_RATIO = 0.30
+CAP_PER_CLASS = 200_000
 MAX_CATEGORIES = 200
+MAX_TOKEN_LEN = 256
+FLOAT32_LIMIT = 1e30
 EARLY_STOPPING_ROUNDS = 30
 PREDICT_CHUNK = 200_000
 NUM_THREADS = 4
 
+# Monotonic session clocks and duplicate lab channel frequency not covered by shared.config.DROP_COLUMNS.
+EXCLUDED_TEMPORAL_FEATURES = frozenset({
+    "frame.time",
+    "frame.time_relative",
+    "radiotap.timestamp.ts",
+    "radiotap.mactime",
+    "wlan_radio.timestamp",
+    "wlan_radio.start_tsf",
+    "wlan_radio.end_tsf",
+    "wlan.fixed.timestamp",
+    "radiotap.channel.freq",
+})
+
 CANDIDATES = [
     {
-        "n_estimators": 350,
+        "n_estimators": 250,
         "learning_rate": 0.08,
+        "num_leaves": 31,
+        "max_depth": 8,
+        "min_child_samples": 50,
+        "subsample": 0.8,
+        "colsample_bytree": 0.5,
+        "reg_lambda": 2.0,
+    },
+    {
+        "n_estimators": 300,
+        "learning_rate": 0.05,
         "num_leaves": 63,
         "max_depth": 12,
         "min_child_samples": 50,
         "subsample": 0.8,
-        "colsample_bytree": 0.8,
-        "reg_lambda": 1.0,
-        "class_weight": None,
-    },
-    {
-        "n_estimators": 350,
-        "learning_rate": 0.08,
-        "num_leaves": 63,
-        "max_depth": 12,
-        "min_child_samples": 30,
-        "subsample": 0.8,
-        "colsample_bytree": 0.8,
-        "reg_lambda": 1.0,
-        "class_weight": "sqrt_balanced",
-    },
-    {
-        "n_estimators": 450,
-        "learning_rate": 0.05,
-        "num_leaves": 95,
-        "max_depth": -1,
-        "min_child_samples": 30,
-        "subsample": 0.8,
-        "colsample_bytree": 0.7,
+        "colsample_bytree": 0.5,
         "reg_lambda": 2.0,
-        "class_weight": "sqrt_balanced",
+    },
+    {
+        "n_estimators": 300,
+        "learning_rate": 0.05,
+        "num_leaves": 63,
+        "max_depth": 16,
+        "min_child_samples": 100,
+        "subsample": 0.8,
+        "colsample_bytree": 0.4,
+        "reg_lambda": 5.0,
     },
 ]
 
@@ -90,6 +111,12 @@ def get_feature_columns(parquet_path: Path) -> list[str]:
     return [name for name in schema.names if name not in excluded]
 
 
+def _clamp_float32(val: float) -> float:
+    if not math.isfinite(val) or abs(val) > FLOAT32_LIMIT:
+        return np.nan
+    return val
+
+
 def _parse_token(raw_str: str, cmap: dict, fit_cats: bool) -> float:
     s = raw_str.strip()
     if not s or s.lower() in ("nan", "none", "?"):
@@ -98,7 +125,7 @@ def _parse_token(raw_str: str, cmap: dict, fit_cats: bool) -> float:
         s = s.split(",", 1)[0].strip()
     if s.startswith(("0x", "0X")):
         try:
-            return float(int(s, 16))
+            return _clamp_float32(float(int(s, 16)))
         except (ValueError, OverflowError):
             return np.nan
     low = s.lower()
@@ -107,17 +134,18 @@ def _parse_token(raw_str: str, cmap: dict, fit_cats: bool) -> float:
     if low == "false":
         return 0.0
     try:
-        return float(s)
-    except ValueError:
+        return _clamp_float32(float(s))
+    except (ValueError, OverflowError):
+        if len(s) > MAX_TOKEN_LEN:
+            return np.nan
         if fit_cats:
-            if len(cmap) < MAX_CATEGORIES and s not in cmap:
+            if s not in cmap and len(cmap) < MAX_CATEGORIES:
                 cmap[s] = float(len(cmap) + 1)
             return cmap.get(s, np.nan)
         return cmap.get(s, np.nan)
 
 
 def _convert_column_values(raw_vals: list, cmap: dict, fit_cats: bool) -> np.ndarray:
-    """Chuyển đổi danh sách giá trị của 1 cột sang mảng float32 dùng bộ nhớ đệm (memoization)."""
     cache = {}
     out = np.empty(len(raw_vals), dtype=np.float32)
     for idx, v in enumerate(raw_vals):
@@ -127,7 +155,7 @@ def _convert_column_values(raw_vals: list, cmap: dict, fit_cats: bool) -> np.nda
             out[idx] = 1.0 if v else 0.0
         elif isinstance(v, (int, float)):
             try:
-                out[idx] = float(v)
+                out[idx] = _clamp_float32(float(v))
             except OverflowError:
                 out[idx] = np.nan
         elif v in cache:
@@ -148,20 +176,52 @@ def read_labels(parquet_path: Path) -> np.ndarray:
     )
 
 
-def load_train_columnar(
-    parquet_path: Path,
-    feature_cols: list[str],
-    normal_keep_ratio: float = NORMAL_KEEP_RATIO,
-):
-    """Đọc từng cột từ Parquet (không dùng to_pandas), giữ 100% mẫu tấn công + 10% mẫu Normal."""
-    rng = np.random.default_rng(SEED)
+def select_training_rows(y_all: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    keep = np.zeros(len(y_all), dtype=bool)
+    for cls in np.unique(y_all):
+        positions = np.flatnonzero(y_all == cls)
+        if cls == NORMAL_INDEX:
+            positions = positions[rng.random(len(positions)) < NORMAL_KEEP_RATIO]
+        if len(positions) > CAP_PER_CLASS:
+            positions = rng.choice(positions, CAP_PER_CLASS, replace=False)
+        keep[positions] = True
+    return np.flatnonzero(keep)
 
+
+def _build_top_category_map(raw_vals: list) -> dict[str, float]:
+    counts: Counter[str] = Counter()
+    seen_token: dict[str, str | None] = {}
+    for v in raw_vals:
+        if v is None or isinstance(v, (bool, int, float)):
+            continue
+        if v in seen_token:
+            tok = seen_token[v]
+            if tok is not None:
+                counts[tok] += 1
+            continue
+        s = str(v).strip()
+        if not s or len(s) > MAX_TOKEN_LEN or s.lower() in ("nan", "none", "?", "true", "false"):
+            seen_token[v] = None
+            continue
+        token = s.split(",", 1)[0].strip() if "," in s else s
+        if not token or token.startswith(("0x", "0X")):
+            seen_token[v] = None
+            continue
+        try:
+            float(token)
+            seen_token[v] = None
+        except (ValueError, OverflowError):
+            seen_token[v] = token
+            counts[token] += 1
+    return {tok: float(idx + 1) for idx, (tok, _) in enumerate(counts.most_common(MAX_CATEGORIES))}
+
+
+def load_train_columnar(parquet_path: Path, feature_cols: list[str]):
+    rng = np.random.default_rng(SEED)
     y_all = read_labels(parquet_path)
-    is_attack = y_all != NORMAL_INDEX
-    keep_mask = is_attack | (rng.random(len(y_all)) < normal_keep_ratio)
-    keep_indices = np.flatnonzero(keep_mask)
+    keep_indices = select_training_rows(y_all, rng)
     y_train = y_all[keep_indices]
-    del y_all, is_attack, keep_mask
+    del y_all
     gc.collect()
 
     n_rows = len(keep_indices)
@@ -171,25 +231,29 @@ def load_train_columnar(
     cat_maps = {}
 
     for i, col_name in enumerate(feature_cols):
-        col_vals = pq.read_table(parquet_path, columns=[col_name], use_threads=False)[col_name].to_pylist()
-        sampled_vals = [col_vals[idx] for idx in keep_indices]
-        del col_vals
+        if col_name in EXCLUDED_TEMPORAL_FEATURES:
+            X_train[:, i] = 0.0
+            col_medians[i] = 0.0
+        else:
+            col_vals = pq.read_table(parquet_path, columns=[col_name], use_threads=False)[col_name].to_pylist()
+            sampled_vals = [col_vals[idx] for idx in keep_indices]
+            del col_vals
 
-        cmap = {}
-        arr = _convert_column_values(sampled_vals, cmap, fit_cats=True)
-        del sampled_vals
+            cmap = _build_top_category_map(sampled_vals)
+            arr = _convert_column_values(sampled_vals, cmap, fit_cats=False)
+            del sampled_vals
 
-        if cmap:
-            cat_maps[col_name] = cmap
+            if cmap:
+                cat_maps[col_name] = cmap
 
-        finite = np.isfinite(arr)
-        med = float(np.median(arr[finite])) if np.any(finite) else 0.0
-        col_medians[i] = med
-        arr[~finite] = med
-        X_train[:, i] = arr
+            finite = np.isfinite(arr)
+            med = float(np.median(arr[finite])) if np.any(finite) else 0.0
+            col_medians[i] = med
+            arr[~finite] = med
+            X_train[:, i] = arr
 
         if (i + 1) % 50 == 0 or (i + 1) == n_cols:
-            print(f"    -> Đã nạp {i + 1}/{n_cols} cột...", flush=True)
+            print(f"    Loaded {i + 1}/{n_cols} columns", flush=True)
 
     gc.collect()
     return X_train, y_train, col_medians, cat_maps
@@ -201,44 +265,29 @@ def load_eval_columnar(
     col_medians: np.ndarray,
     cat_maps: dict,
 ):
-    """Nạp toàn bộ tập Val/Test theo từng cột một để tránh tràn RAM và Segfault."""
     y_true = read_labels(parquet_path)
     n_rows = len(y_true)
     n_cols = len(feature_cols)
     X = np.empty((n_rows, n_cols), dtype=np.float32)
 
     for i, col_name in enumerate(feature_cols):
-        col_vals = pq.read_table(parquet_path, columns=[col_name], use_threads=False)[col_name].to_pylist()
-        cmap = cat_maps.get(col_name, {})
-        arr = _convert_column_values(col_vals, cmap, fit_cats=False)
-        del col_vals
+        if col_name in EXCLUDED_TEMPORAL_FEATURES:
+            X[:, i] = 0.0
+        else:
+            col_vals = pq.read_table(parquet_path, columns=[col_name], use_threads=False)[col_name].to_pylist()
+            cmap = cat_maps.get(col_name, {})
+            arr = _convert_column_values(col_vals, cmap, fit_cats=False)
+            del col_vals
 
-        finite = np.isfinite(arr)
-        arr[~finite] = col_medians[i]
-        X[:, i] = arr
+            finite = np.isfinite(arr)
+            arr[~finite] = col_medians[i]
+            X[:, i] = arr
 
         if (i + 1) % 80 == 0 or (i + 1) == n_cols:
-            print(f"    -> Đã nạp {i + 1}/{n_cols} cột...", flush=True)
+            print(f"    Loaded {i + 1}/{n_cols} columns", flush=True)
 
     gc.collect()
     return X, y_true
-
-
-def compute_class_weights(y: np.ndarray, mode: str | None) -> dict[int, float] | None:
-    """Tính trọng số lớp dạng sqrt-balanced để nâng Recall lớp hiếm mà không bùng nổ cảnh báo giả."""
-    if mode is None:
-        return None
-    classes, counts = np.unique(y, return_counts=True)
-    n_total = float(len(y))
-    n_classes = float(len(classes))
-    if mode == "sqrt_balanced":
-        raw = np.sqrt(n_total / (n_classes * counts.astype(np.float64)))
-        norm = raw / np.mean(raw)
-        return {int(cls): float(w) for cls, w in zip(classes, norm)}
-    if mode == "balanced":
-        raw = n_total / (n_classes * counts.astype(np.float64))
-        return {int(cls): float(w) for cls, w in zip(classes, raw)}
-    raise ValueError(f"Chế độ class_weight không hỗ trợ: {mode}")
 
 
 def predict_chunked(model, X: np.ndarray, chunk_size: int = PREDICT_CHUNK) -> np.ndarray:
@@ -281,8 +330,8 @@ def save_evidence(y_true, y_pred, feature_cols, importances, train_sec, latency_
     im = ax.imshow(cm_norm, cmap="Blues", vmin=0, vmax=1)
     ax.set_xticks(label_indices, LABELS, rotation=55, ha="right")
     ax.set_yticks(label_indices, LABELS)
-    ax.set_xlabel("Dự đoán (Predicted)")
-    ax.set_ylabel("Thực tế (True)")
+    ax.set_xlabel("Predicted")
+    ax.set_ylabel("True")
     ax.set_title("LightGBM - Normalized Confusion Matrix (AWID3 Test)")
     fig.colorbar(im, ax=ax)
     fig.tight_layout()
@@ -313,37 +362,28 @@ def main():
     test_path = data_dir / "test.parquet"
 
     feature_cols = get_feature_columns(train_path)
-    print(f"[*] Số cột đặc trưng sử dụng: {len(feature_cols)}", flush=True)
+    print(f"[INFO] Feature columns: {len(feature_cols)}", flush=True)
 
-    print("[*] Đang nạp tập Train theo từng cột (100% lớp tấn công + 10% lớp Normal)...", flush=True)
+    print("[INFO] Loading training split...", flush=True)
     t0 = time.time()
-    X_train, y_train, col_medians, cat_maps = load_train_columnar(
-        train_path, feature_cols, normal_keep_ratio=NORMAL_KEEP_RATIO
-    )
+    X_train, y_train, col_medians, cat_maps = load_train_columnar(train_path, feature_cols)
     print(
-        f"[+] Đã nạp X_train: {X_train.shape} | RAM: {X_train.nbytes / (1024**3):.2f} GB ({time.time() - t0:.1f}s)",
+        f"[INFO] X_train: {X_train.shape} ({X_train.nbytes / (1024**3):.2f} GB, {time.time() - t0:.1f}s)",
         flush=True,
     )
-    cls_counts = {INDEX_TO_LABEL[int(c)]: int(n) for c, n in zip(*np.unique(y_train, return_counts=True))}
-    print(f"    Phân bố lớp Train: {cls_counts}", flush=True)
 
-    print("\n[*] Đang nạp tập Validation theo từng cột...", flush=True)
+    print("[INFO] Loading validation split...", flush=True)
     t_val = time.time()
     X_val, y_val = load_eval_columnar(val_path, feature_cols, col_medians, cat_maps)
     print(
-        f"[+] Đã nạp X_val: {X_val.shape} | RAM: {X_val.nbytes / (1024**3):.2f} GB ({time.time() - t_val:.1f}s)",
+        f"[INFO] X_val: {X_val.shape} ({X_val.nbytes / (1024**3):.2f} GB, {time.time() - t_val:.1f}s)",
         flush=True,
     )
 
     best_model, best_params, best_train_sec, best_f1 = None, None, 0.0, -1.0
 
     for params in CANDIDATES:
-        cw = compute_class_weights(y_train, params["class_weight"])
-        val_sw = None
-        if cw is not None:
-            val_sw = [np.array([cw.get(int(c), 1.0) for c in y_val], dtype=np.float32)]
-
-        print(f"\n[*] Đang train LightGBM với tham số: {params}", flush=True)
+        print(f"\n[INFO] Training candidate: {params}", flush=True)
         clf = lgb.LGBMClassifier(
             objective="multiclass",
             num_class=len(LABELS),
@@ -356,7 +396,6 @@ def main():
             subsample_freq=1,
             colsample_bytree=params["colsample_bytree"],
             reg_lambda=params["reg_lambda"],
-            class_weight=cw,
             importance_type="gain",
             random_state=SEED,
             n_jobs=NUM_THREADS,
@@ -368,7 +407,6 @@ def main():
             X_train,
             y_train,
             eval_set=[(X_val, y_val)],
-            eval_sample_weight=val_sw,
             callbacks=[
                 lgb.early_stopping(EARLY_STOPPING_ROUNDS, verbose=True),
                 lgb.log_evaluation(50),
@@ -381,7 +419,7 @@ def main():
         val_acc = accuracy_score(y_val, yv_pred)
         best_iter = int(getattr(clf, "best_iteration_", 0) or params["n_estimators"])
         print(
-            f"[+] Hoàn tất {elapsed:.1f}s (best_iter={best_iter}) -> Val Accuracy: {val_acc:.4f} | Val Macro-F1: {val_f1:.4f}",
+            f"[INFO] Completed in {elapsed:.1f}s (best_iter={best_iter}) | Val Acc: {val_acc:.4f} | Val Macro-F1: {val_f1:.4f}",
             flush=True,
         )
 
@@ -392,17 +430,17 @@ def main():
             best_train_sec = elapsed
         else:
             del clf
-        del val_sw, yv_pred
+        del yv_pred
         gc.collect()
 
     del X_train, y_train, X_val, y_val
     gc.collect()
 
-    print(f"\n[*] Mô hình tốt nhất trên Validation (Macro-F1={best_f1:.4f}): {best_params}", flush=True)
-    print("[*] Đang nạp tập Test để đánh giá cuối cùng...", flush=True)
+    print(f"\n[INFO] Best validation model (Macro-F1={best_f1:.4f}): {best_params}", flush=True)
+    print("[INFO] Loading test split...", flush=True)
     t_test = time.time()
     X_test, y_test = load_eval_columnar(test_path, feature_cols, col_medians, cat_maps)
-    print(f"[+] Đã nạp X_test: {X_test.shape} ({time.time() - t_test:.1f}s)", flush=True)
+    print(f"[INFO] X_test: {X_test.shape} ({time.time() - t_test:.1f}s)", flush=True)
 
     sample_n = min(1000, len(X_test))
     t_lat = time.perf_counter()
@@ -419,7 +457,9 @@ def main():
         latency_ms,
         best_params,
     )
-    print("[+] Kết quả trên tập Test:", json.dumps(metrics, indent=2, ensure_ascii=False), flush=True)
+    print("[INFO] Test metrics:", json.dumps(metrics, indent=2), flush=True)
+    print("\n[INFO] Per-class test report:", flush=True)
+    print(pd.read_csv(EVIDENCE_DIR / "per_class_report.csv").to_string(index=False), flush=True)
 
     del X_test, y_test, yt_pred
     gc.collect()
@@ -437,17 +477,15 @@ def main():
         "category_maps": cat_maps,
     }
     meta_file = ARTIFACTS_DIR / "metadata.json"
-    meta_file.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+    meta_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
     model_mb = model_file.stat().st_size / (1024 * 1024)
     meta_mb = meta_file.stat().st_size / (1024 * 1024)
     print(
-        f"\n[SUCCESS] Đã lưu model.joblib ({model_mb:.2f} MB) và metadata.json ({meta_mb:.2f} MB) tại {ARTIFACTS_DIR}",
+        f"\n[INFO] Saved model.joblib ({model_mb:.2f} MB) and metadata.json ({meta_mb:.2f} MB) to {ARTIFACTS_DIR}",
         flush=True,
     )
-    if model_mb >= 100.0 or meta_mb >= 100.0:
-        print("[WARNING] Có tệp vượt quá giới hạn 100 MB của GitHub!", flush=True)
-    print(f"[SUCCESS] Đã lưu toàn bộ bằng chứng tại {EVIDENCE_DIR}", flush=True)
+    print(f"[INFO] Saved evaluation evidence to {EVIDENCE_DIR}", flush=True)
 
 
 if __name__ == "__main__":
