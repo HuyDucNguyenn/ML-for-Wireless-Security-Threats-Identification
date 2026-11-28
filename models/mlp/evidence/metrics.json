@@ -1,0 +1,18 @@
+{
+  "model": "MLP",
+  "best_params": {
+    "hidden_layer_sizes": [
+      256,
+      128
+    ],
+    "alpha": 0.0001,
+    "learning_rate_init": 0.001,
+    "oversample_to": null
+  },
+  "accuracy": 0.9535992378137007,
+  "macro_f1": 0.8011111666211317,
+  "weighted_f1": 0.941386939706037,
+  "train_time_seconds": 146.14102697372437,
+  "predict_latency_ms_per_packet": 0.004968098000063037,
+  "total_test_packets": 1123085
+}
