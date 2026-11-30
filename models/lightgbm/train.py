@@ -58,17 +58,29 @@ EARLY_STOPPING_ROUNDS = 30
 PREDICT_CHUNK = 200_000
 NUM_THREADS = 4
 
-# Monotonic session clocks and duplicate lab channel frequency not covered by shared.config.DROP_COLUMNS.
-EXCLUDED_TEMPORAL_FEATURES = frozenset({
+# Session clocks and capture-hardware/PHY-band fields that do not generalize across Wi-Fi adapters or bands.
+EXCLUDED_FEATURES = frozenset({
+    "frame.len",
     "frame.time",
     "frame.time_relative",
-    "radiotap.timestamp.ts",
-    "radiotap.mactime",
-    "wlan_radio.timestamp",
-    "wlan_radio.start_tsf",
-    "wlan_radio.end_tsf",
-    "wlan.fixed.timestamp",
+    "radiotap.channel.flags.cck",
+    "radiotap.channel.flags.ofdm",
     "radiotap.channel.freq",
+    "radiotap.datarate",
+    "radiotap.dbm_antsignal",
+    "radiotap.length",
+    "radiotap.mactime",
+    "radiotap.present.tsft",
+    "radiotap.rxflags",
+    "radiotap.timestamp.ts",
+    "radiotap.vendor_oui",
+    "wlan.fixed.timestamp",
+    "wlan_radio.data_rate",
+    "wlan_radio.duration",
+    "wlan_radio.end_tsf",
+    "wlan_radio.phy",
+    "wlan_radio.start_tsf",
+    "wlan_radio.timestamp",
 })
 
 CANDIDATES = [
@@ -231,7 +243,7 @@ def load_train_columnar(parquet_path: Path, feature_cols: list[str]):
     cat_maps = {}
 
     for i, col_name in enumerate(feature_cols):
-        if col_name in EXCLUDED_TEMPORAL_FEATURES:
+        if col_name in EXCLUDED_FEATURES:
             X_train[:, i] = 0.0
             col_medians[i] = 0.0
         else:
@@ -271,7 +283,7 @@ def load_eval_columnar(
     X = np.empty((n_rows, n_cols), dtype=np.float32)
 
     for i, col_name in enumerate(feature_cols):
-        if col_name in EXCLUDED_TEMPORAL_FEATURES:
+        if col_name in EXCLUDED_FEATURES:
             X[:, i] = 0.0
         else:
             col_vals = pq.read_table(parquet_path, columns=[col_name], use_threads=False)[col_name].to_pylist()
